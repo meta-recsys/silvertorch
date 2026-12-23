@@ -18,6 +18,9 @@
 #include <cfloat>
 #include <cmath>
 #include <limits>
+#include <vector>
+
+#include "fused_kmean_ann_fresh_region.h"
 
 namespace st::ops::fused_kmean_ann {
 
@@ -310,6 +313,70 @@ fused_kmean_ann_with_partial_masks_multiple_cpu(
   return std::make_tuple(std::move(list_of_scores), std::move(list_of_indices));
 }
 
+static Tensor fused_kmean_ann_fresh_region_update_cpu(
+    const Tensor& cluster_offsets,
+    const Tensor& cluster_length,
+    const Tensor& embeddings,
+    const Tensor& fresh_embeddings,
+    const Tensor& fresh_cluster_ids,
+    int64_t num_main_clusters,
+    const std::optional<Tensor>& per_embedding_scale,
+    const std::optional<Tensor>& fresh_per_embedding_scale) {
+  check_fresh_region_update_args(
+      cluster_offsets,
+      cluster_length,
+      embeddings,
+      fresh_embeddings,
+      fresh_cluster_ids,
+      num_main_clusters,
+      per_embedding_scale,
+      fresh_per_embedding_scale);
+  TORCH_CHECK(embeddings.is_cpu(), "all tensors must be on CPU");
+
+  const int64_t k = num_main_clusters;
+  const int64_t num_fresh = fresh_embeddings.size(0);
+  auto offsets_a = cluster_offsets.accessor<int64_t, 1>();
+  auto lengths_a = cluster_length.accessor<int64_t, 1>();
+  auto cids_a = fresh_cluster_ids.accessor<int64_t, 1>();
+  const int64_t main_size = offsets_a[k];
+  int64_t min_cid = 0;
+  int64_t max_cid = 0;
+  if (num_fresh > 0) {
+    auto [min_t, max_t] = at::aminmax(fresh_cluster_ids);
+    min_cid = min_t.item<int64_t>();
+    max_cid = max_t.item<int64_t>();
+  }
+  const int64_t capacity = check_fresh_region_bounds(
+      main_size, embeddings.size(0), num_fresh, min_cid, max_cid, k);
+
+  std::vector<int64_t> next_row(k, 0);
+  for (int64_t i = 0; i < num_fresh; ++i) {
+    ++next_row[cids_a[i]];
+  }
+  int64_t row = main_size;
+  for (int64_t c = 0; c < k; ++c) {
+    offsets_a[k + c] = row;
+    lengths_a[k + c] = next_row[c];
+    next_row[c] = row;
+    row += lengths_a[k + c];
+  }
+
+  Tensor dest_rows = at::empty({num_fresh}, cluster_offsets.options());
+  auto dest_a = dest_rows.accessor<int64_t, 1>();
+  for (int64_t i = 0; i < num_fresh; ++i) {
+    dest_a[i] = next_row[cids_a[i]]++;
+  }
+
+  const int64_t stale_rows = capacity - num_fresh;
+  embeddings.index_copy_(0, dest_rows, fresh_embeddings);
+  embeddings.narrow(0, main_size + num_fresh, stale_rows).zero_();
+  if (per_embedding_scale.has_value()) {
+    per_embedding_scale->index_copy_(0, dest_rows, *fresh_per_embedding_scale);
+    per_embedding_scale->narrow(0, main_size + num_fresh, stale_rows).zero_();
+  }
+  return dest_rows;
+}
+
 TORCH_LIBRARY_FRAGMENT(st, m) {
   // fused_kmean_ann: Fused KMeans-based Approximate Nearest Neighbor search.
   //
@@ -452,6 +519,73 @@ TORCH_LIBRARY_FRAGMENT(st, m) {
       "Tensor[]? list_per_embedding_scale=None, "
       "bool fuse=False "
       ") -> (Tensor[], Tensor[])");
+
+  // fused_kmean_ann_fresh_region_update: rewrite the fresh region of a
+  // unified main + fresh index in place.
+  //
+  // Unified layout searched by fused_kmean_ann:
+  //   - One embedding table of N + C rows: main items in rows [0, N), and a
+  //     reserved fresh region of C rows in [N, N + C).
+  //   - Fresh items reuse the K main centroids. A fresh item whose nearest
+  //     main centroid is c lives in fresh sub-bucket c + K.
+  //   - cluster_offsets and cluster_length are 2K-entry tables: [0, K) for
+  //     main clusters, [K, 2K) for the fresh sub-buckets. The main size N is
+  //     cluster_offsets[K]; a search hit is fresh iff its index >= N.
+  //   - A query probing main cluster c also probes c + K, with the per-probe
+  //     lengths gathered from cluster_length. An empty fresh sub-bucket
+  //     contributes nothing.
+  //   - Before the first update the region is empty: every fresh offset is N,
+  //     every fresh length is 0, and the region rows are zero.
+  //
+  // Each call replaces the whole fresh region with the M given items: they are
+  // stably grouped by cluster id (input order kept within a sub-bucket) into
+  // rows [N, N + M), cluster_offsets[K + c] = N + (number of items with
+  // cluster id < c), cluster_length[K + c] = number of items with cluster id
+  // c, and the stale rows [N + M, N + C) are zeroed. Main rows [0, N) and the
+  // main table entries [0, K) are never written. Validation happens before
+  // any write, so a failed call leaves every tensor unchanged.
+  //
+  // Args:
+  //   cluster_offsets: 1-D int64 (2K). Mutated in [K, 2K).
+  //   cluster_length: 1-D int64 (2K) per-cluster lengths. Mutated in [K, 2K).
+  //   embeddings: 2-D (N + C, DIM) unified table, any dtype fused_kmean_ann
+  //     supports. Mutated in rows [N, N + C).
+  //   fresh_embeddings: 2-D (M, DIM), same dtype as embeddings, M <= C.
+  //   fresh_cluster_ids: 1-D int64 (M), the nearest main cluster in [0, K) of
+  //     each fresh item.
+  //   num_main_clusters: K.
+  //   per_embedding_scale: optional 1-D float16 (N + C), the int8 scale table
+  //     of fused_kmean_ann. Mutated in [N, N + C) like embeddings.
+  //   fresh_per_embedding_scale: optional 1-D float16 (M). Required iff
+  //     per_embedding_scale is given.
+  //
+  // Returns:
+  //   dest_rows: 1-D int64 (M). dest_rows[i] is the unified row fresh item i
+  //   was written to, so per-item side tables (ids, attributes, filter bits)
+  //   can be scattered with the same permutation.
+  //
+  // Example (K = 2, N = 4, C = 3):
+  //   cluster_offsets = [0, 2, 4, 4], cluster_length = [2, 2, 0, 0]
+  //   dest_rows = st.fused_kmean_ann_fresh_region_update(
+  //       cluster_offsets, cluster_length, embeddings,
+  //       fresh_embeddings,                 # rows e0, e1
+  //       tensor([1, 0]), 2)
+  //   # dest_rows == [5, 4]; embeddings[4] == e1, embeddings[5] == e0,
+  //   # embeddings[6] == 0
+  //   # cluster_offsets == [0, 2, 4, 5], cluster_length == [2, 2, 1, 1]
+  //   # Probing main cluster 1 then means cluster_ids [1, 3] with lengths
+  //   # [2, 1].
+  m.def(
+      "fused_kmean_ann_fresh_region_update("
+      "Tensor(a!) cluster_offsets, "
+      "Tensor(b!) cluster_length, "
+      "Tensor(c!) embeddings, "
+      "Tensor fresh_embeddings, "
+      "Tensor fresh_cluster_ids, "
+      "int num_main_clusters, "
+      "Tensor(d!)? per_embedding_scale=None, "
+      "Tensor? fresh_per_embedding_scale=None "
+      ") -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(st, CPU, m) {
@@ -474,6 +608,14 @@ TORCH_LIBRARY_IMPL(st, CPU, m) {
       torch::dispatch(
           c10::DispatchKey::CPU,
           TORCH_FN(fused_kmean_ann_with_partial_masks_multiple_cpu)));
+}
+
+TORCH_LIBRARY_IMPL(st, CPU, m) {
+  m.impl(
+      "fused_kmean_ann_fresh_region_update",
+      torch::dispatch(
+          c10::DispatchKey::CPU,
+          TORCH_FN(fused_kmean_ann_fresh_region_update_cpu)));
 }
 
 } // namespace st::ops::fused_kmean_ann

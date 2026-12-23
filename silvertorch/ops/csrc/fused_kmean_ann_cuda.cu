@@ -25,8 +25,10 @@
 #include <algorithm>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "fused_kmean_ann.cuh"
+#include "fused_kmean_ann_fresh_region.h"
 #include "simple_index_mm.cuh"
 
 #define BLOOM_INDEX_CUDA
@@ -411,7 +413,7 @@ __global__ void generate_remaining_payload_kernel(
         (doc_idex_start + kBitMaskSizePerUInt64 - 1) / kBitMaskSizePerUInt64 *
         kBitMaskSizePerUInt64;
     uint64_t filtering_bitmask = 0;
-    if (filtering_bitmask_ptr != nullptr) {
+    if (filtering_bitmask_ptr != nullptr && remaining_docs > 0) {
       int32_t final_row = filtering_bitmask_index_ptr == nullptr
           ? row
           : static_cast<int32_t>(*(filtering_bitmask_index_ptr + row));
@@ -2514,6 +2516,226 @@ fused_kmean_ann_with_partial_masks_multiple_cuda(
       list_of_indices.begin(), list_of_indices.end());
 
   return std::make_tuple(std::move(scores_vec), std::move(indices_vec));
+}
+
+namespace {
+
+// Region row r takes fresh item sorted_order[r] when r < num_fresh and is
+// zeroed otherwise. Rows are copied as UNIT_T words so the kernel is
+// independent of the embedding dtype.
+template <typename UNIT_T>
+__global__ void write_fresh_region_kernel(
+    const UNIT_T* __restrict__ fresh_embeddings,
+    const int64_t* __restrict__ sorted_order,
+    const c10::Half* __restrict__ fresh_scale,
+    UNIT_T* __restrict__ region_embeddings,
+    c10::Half* __restrict__ region_scale,
+    int64_t* __restrict__ dest_rows,
+    int64_t main_size,
+    int64_t num_fresh,
+    int64_t capacity,
+    int64_t units_per_row,
+    TORCH_DSA_KERNEL_ARGS) {
+  const int64_t total_units = capacity * units_per_row;
+  for (int64_t index =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < total_units;
+       index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t row = index / units_per_row;
+    const int64_t unit = index - row * units_per_row;
+    if (row >= num_fresh) {
+      region_embeddings[index] = UNIT_T{};
+      if (unit == 0 && region_scale != nullptr) {
+        region_scale[row] = c10::Half(0.0f);
+      }
+      continue;
+    }
+    const int64_t item = sorted_order[row];
+    region_embeddings[index] = fresh_embeddings[item * units_per_row + unit];
+    if (unit == 0) {
+      dest_rows[item] = main_size + row;
+      if (region_scale != nullptr) {
+        region_scale[row] = fresh_scale[item];
+      }
+    }
+  }
+}
+
+template <typename UNIT_T>
+bool can_copy_rows_as(const void* src, const void* dst, int64_t row_bytes) {
+  constexpr auto kUnitBytes = sizeof(UNIT_T);
+  return row_bytes % kUnitBytes == 0 &&
+      reinterpret_cast<uintptr_t>(src) % kUnitBytes == 0 &&
+      reinterpret_cast<uintptr_t>(dst) % kUnitBytes == 0;
+}
+
+template <typename UNIT_T>
+void launch_write_fresh_region(
+    const void* fresh_embeddings,
+    const int64_t* sorted_order,
+    const c10::Half* fresh_scale,
+    void* region_embeddings,
+    c10::Half* region_scale,
+    int64_t* dest_rows,
+    int64_t main_size,
+    int64_t num_fresh,
+    int64_t capacity,
+    int64_t row_bytes) {
+  const int64_t units_per_row =
+      row_bytes / static_cast<int64_t>(sizeof(UNIT_T));
+  const auto grid_size = std::min(
+      (capacity * units_per_row + kBlockSize - 1) / kBlockSize,
+      128L * at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+  MAYBE_TORCH_DSA_KERNEL_LAUNCH(
+      write_fresh_region_kernel<UNIT_T>,
+      grid_size,
+      kBlockSize,
+      0,
+      at::cuda::getCurrentCUDAStream(),
+      static_cast<const UNIT_T*>(fresh_embeddings),
+      sorted_order,
+      fresh_scale,
+      static_cast<UNIT_T*>(region_embeddings),
+      region_scale,
+      dest_rows,
+      main_size,
+      num_fresh,
+      capacity,
+      units_per_row);
+}
+
+void write_fresh_region(
+    const Tensor& fresh_embeddings,
+    const Tensor& sorted_order,
+    const std::optional<Tensor>& fresh_scale,
+    const Tensor& embeddings,
+    const std::optional<Tensor>& per_embedding_scale,
+    const Tensor& dest_rows,
+    int64_t main_size,
+    int64_t num_fresh,
+    int64_t capacity) {
+  const int64_t row_bytes = embeddings.size(1) * embeddings.element_size();
+  const void* src = fresh_embeddings.const_data_ptr();
+  void* dst =
+      static_cast<char*>(embeddings.mutable_data_ptr()) + main_size * row_bytes;
+  const c10::Half* fresh_scale_ptr = fresh_scale.has_value()
+      ? fresh_scale->const_data_ptr<c10::Half>()
+      : nullptr;
+  c10::Half* region_scale_ptr = per_embedding_scale.has_value()
+      ? per_embedding_scale->mutable_data_ptr<c10::Half>() + main_size
+      : nullptr;
+  const int64_t* order_ptr = sorted_order.const_data_ptr<int64_t>();
+  int64_t* dest_ptr = dest_rows.mutable_data_ptr<int64_t>();
+
+#define LAUNCH_WRITE_FRESH_REGION(UNIT_T) \
+  launch_write_fresh_region<UNIT_T>(      \
+      src,                                \
+      order_ptr,                          \
+      fresh_scale_ptr,                    \
+      dst,                                \
+      region_scale_ptr,                   \
+      dest_ptr,                           \
+      main_size,                          \
+      num_fresh,                          \
+      capacity,                           \
+      row_bytes)
+
+  if (can_copy_rows_as<int4>(src, dst, row_bytes)) {
+    LAUNCH_WRITE_FRESH_REGION(int4);
+  } else if (can_copy_rows_as<int2>(src, dst, row_bytes)) {
+    LAUNCH_WRITE_FRESH_REGION(int2);
+  } else if (can_copy_rows_as<int32_t>(src, dst, row_bytes)) {
+    LAUNCH_WRITE_FRESH_REGION(int32_t);
+  } else if (can_copy_rows_as<int16_t>(src, dst, row_bytes)) {
+    LAUNCH_WRITE_FRESH_REGION(int16_t);
+  } else {
+    LAUNCH_WRITE_FRESH_REGION(int8_t);
+  }
+#undef LAUNCH_WRITE_FRESH_REGION
+}
+
+} // namespace
+
+Tensor fused_kmean_ann_fresh_region_update_cuda(
+    const Tensor& cluster_offsets,
+    const Tensor& cluster_length,
+    const Tensor& embeddings,
+    const Tensor& fresh_embeddings,
+    const Tensor& fresh_cluster_ids,
+    int64_t num_main_clusters,
+    const std::optional<Tensor>& per_embedding_scale,
+    const std::optional<Tensor>& fresh_per_embedding_scale) {
+  check_fresh_region_update_args(
+      cluster_offsets,
+      cluster_length,
+      embeddings,
+      fresh_embeddings,
+      fresh_cluster_ids,
+      num_main_clusters,
+      per_embedding_scale,
+      fresh_per_embedding_scale);
+  TORCH_CHECK(embeddings.is_cuda(), "all tensors must be on a CUDA device");
+  TORCH_CHECK(
+      embeddings.is_contiguous() && fresh_embeddings.is_contiguous(),
+      "embeddings and fresh_embeddings must be contiguous");
+  if (per_embedding_scale.has_value()) {
+    TORCH_CHECK(
+        per_embedding_scale->is_contiguous() &&
+            fresh_per_embedding_scale->is_contiguous(),
+        "per_embedding_scale and fresh_per_embedding_scale must be contiguous");
+  }
+  at::cuda::CUDAGuard device_guard(embeddings.device());
+
+  const int64_t k = num_main_clusters;
+  const int64_t num_fresh = fresh_embeddings.size(0);
+
+  // One device-to-host copy carries the main size and the cluster id range.
+  std::vector<Tensor> device_stats{cluster_offsets.select(0, k)};
+  if (num_fresh > 0) {
+    auto [min_cid, max_cid] = at::aminmax(fresh_cluster_ids);
+    device_stats.push_back(std::move(min_cid));
+    device_stats.push_back(std::move(max_cid));
+  }
+  const Tensor host_stats = at::stack(device_stats).cpu();
+  const int64_t* stats = host_stats.const_data_ptr<int64_t>();
+  const int64_t main_size = stats[0];
+  const int64_t capacity = check_fresh_region_bounds(
+      main_size,
+      embeddings.size(0),
+      num_fresh,
+      num_fresh > 0 ? stats[1] : 0,
+      num_fresh > 0 ? stats[2] : 0,
+      k);
+
+  const Tensor counts =
+      at::zeros({k}, cluster_offsets.options())
+          .index_add_(0, fresh_cluster_ids, at::ones_like(fresh_cluster_ids));
+  const Tensor fresh_offsets = counts.cumsum(0).sub_(counts).add_(main_size);
+  cluster_offsets.narrow(0, k, k).copy_(fresh_offsets);
+  cluster_length.narrow(0, k, k).copy_(counts);
+
+  const Tensor sorted_order = std::get<1>(at::sort(
+      fresh_cluster_ids, /*stable=*/true, /*dim=*/0, /*descending=*/false));
+  Tensor dest_rows = at::empty({num_fresh}, cluster_offsets.options());
+  write_fresh_region(
+      fresh_embeddings,
+      sorted_order,
+      fresh_per_embedding_scale,
+      embeddings,
+      per_embedding_scale,
+      dest_rows,
+      main_size,
+      num_fresh,
+      capacity);
+  return dest_rows;
+}
+
+TORCH_LIBRARY_IMPL(st, CUDA, m) {
+  m.impl(
+      "fused_kmean_ann_fresh_region_update",
+      torch::dispatch(
+          c10::DispatchKey::CUDA,
+          TORCH_FN(fused_kmean_ann_fresh_region_update_cuda)));
 }
 
 TORCH_LIBRARY_IMPL(st, CUDA, m) {

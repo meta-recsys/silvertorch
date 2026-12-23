@@ -134,6 +134,39 @@ def _run_on_device(
     )
 
 
+def _make_all_pass_partial_masks(
+    cluster_offsets: torch.Tensor,
+    cluster_ids: torch.Tensor,
+    cluster_length: torch.Tensor,
+    device: str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate all-pass partial masks (all bits set) for testing."""
+    batch_size = cluster_ids.size(0)
+    num_probes = cluster_ids.size(1)
+
+    cumsum_list = []
+    offset_list = []
+    mask_list = []
+    col_acc = 0
+    for b in range(batch_size):
+        for p in range(num_probes):
+            cid = int(cluster_ids[b, p].item())
+            clen = int(cluster_length[b, p].item())
+            doc_start = int(cluster_offsets[cid].item())
+            offset_in_col = doc_start % 64
+            num_cols = (clen + offset_in_col + 63) // 64 if clen > 0 else 0
+            col_acc += num_cols
+            cumsum_list.append(col_acc)
+            offset_list.append(offset_in_col)
+            for _ in range(num_cols):
+                mask_list.append(-1)
+
+    col_cumsum = torch.tensor(cumsum_list, dtype=torch.int32, device=device)
+    first_offsets = torch.tensor(offset_list, dtype=torch.int8, device=device)
+    col_masks = torch.tensor(mask_list, dtype=torch.long, device=device)
+    return col_cumsum, first_offsets, col_masks
+
+
 # ---------------------------------------------------------------------------
 # Registration tests
 # ---------------------------------------------------------------------------
@@ -625,31 +658,9 @@ class TestFusedKmeanAnnWithPartialMasks(unittest.TestCase):
         cluster_length: torch.Tensor,
         device: str = "cpu",
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Generate all-pass partial masks (all bits set) for testing."""
-        batch_size = cluster_ids.size(0)
-        num_probes = cluster_ids.size(1)
-
-        cumsum_list = []
-        offset_list = []
-        mask_list = []
-        col_acc = 0
-        for b in range(batch_size):
-            for p in range(num_probes):
-                cid = int(cluster_ids[b, p].item())
-                clen = int(cluster_length[b, p].item())
-                doc_start = int(cluster_offsets[cid].item())
-                offset_in_col = doc_start % 64
-                num_cols = (clen + offset_in_col + 63) // 64 if clen > 0 else 0
-                col_acc += num_cols
-                cumsum_list.append(col_acc)
-                offset_list.append(offset_in_col)
-                for _ in range(num_cols):
-                    mask_list.append(-1)
-
-        col_cumsum = torch.tensor(cumsum_list, dtype=torch.int32, device=device)
-        first_offsets = torch.tensor(offset_list, dtype=torch.int8, device=device)
-        col_masks = torch.tensor(mask_list, dtype=torch.long, device=device)
-        return col_cumsum, first_offsets, col_masks
+        return _make_all_pass_partial_masks(
+            cluster_offsets, cluster_ids, cluster_length, device
+        )
 
     def _run_multiple(
         self,
@@ -1032,3 +1043,553 @@ class TestFusedKmeanAnnWithPartialMasks(unittest.TestCase):
                         individual_indices,
                         individual_scores,
                     )
+
+
+# ---------------------------------------------------------------------------
+# Unified main + fresh layout
+#
+# One [N + C] embedding table (main rows [0, N), fresh region [N, N + C)) and
+# [2K] cluster tables, where fresh items reuse the main centroids and live in
+# sub-bucket c + K of their nearest main cluster c.
+# ---------------------------------------------------------------------------
+
+DEVICES: list[str] = ["cpu"] + (["cuda"] if HAS_CUDA else [])
+
+
+def _random_embeddings(rows: int, dim: int, dtype: torch.dtype) -> torch.Tensor:
+    if dtype == torch.int8:
+        return torch.randint(-16, 16, (rows, dim), dtype=torch.int8)
+    return torch.randn(rows, dim).to(dtype)
+
+
+def _build_unified_tables(
+    main_lengths: list[int], capacity: int, dim: int, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Main index extended with an empty fresh region of `capacity` rows."""
+    lengths = torch.tensor(main_lengths, dtype=torch.long)
+    main_size = int(lengths.sum().item())
+    main_offsets = lengths.cumsum(0) - lengths
+    cluster_offsets = torch.cat(
+        [main_offsets, torch.full_like(main_offsets, main_size)]
+    )
+    cluster_length = torch.cat([lengths, torch.zeros_like(lengths)])
+    embeddings = torch.cat(
+        [
+            _random_embeddings(main_size, dim, dtype),
+            torch.zeros(capacity, dim, dtype=dtype),
+        ]
+    )
+    return cluster_offsets, cluster_length, embeddings
+
+
+def _expected_fresh_layout(
+    main_size: int, num_main_clusters: int, fresh_cluster_ids: list[int]
+) -> tuple[list[int], list[int], list[int]]:
+    """(fresh offsets, fresh lengths, destination row of each fresh item)."""
+    offsets = []
+    lengths = []
+    dest_rows = [0] * len(fresh_cluster_ids)
+    next_row = main_size
+    for c in range(num_main_clusters):
+        members = [i for i, cid in enumerate(fresh_cluster_ids) if cid == c]
+        offsets.append(next_row)
+        lengths.append(len(members))
+        for i in members:
+            dest_rows[i] = next_row
+            next_row += 1
+    return offsets, lengths, dest_rows
+
+
+def _fresh_update(
+    device: str,
+    cluster_offsets: torch.Tensor,
+    cluster_length: torch.Tensor,
+    embeddings: torch.Tensor,
+    fresh_embeddings: torch.Tensor,
+    fresh_cluster_ids: torch.Tensor,
+    num_main_clusters: int,
+    per_embedding_scale: torch.Tensor | None = None,
+    fresh_per_embedding_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops.st.fused_kmean_ann_fresh_region_update(
+        cluster_offsets,
+        cluster_length,
+        embeddings,
+        fresh_embeddings.to(device),
+        fresh_cluster_ids.to(device),
+        num_main_clusters,
+        per_embedding_scale,
+        None
+        if fresh_per_embedding_scale is None
+        else fresh_per_embedding_scale.to(device),
+    )
+
+
+class TestFreshRegionUpdate(unittest.TestCase):
+    MAIN_LENGTHS: list[int] = [3, 5, 0, 2]
+    K: int = 4
+    N: int = 10
+    C: int = 8
+    DIM: int = 16
+
+    def test_registered(self) -> None:
+        self.assertTrue(hasattr(torch.ops.st, "fused_kmean_ann_fresh_region_update"))
+
+    def _update_and_verify(
+        self,
+        device: str,
+        tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        fresh_cluster_ids: list[int],
+        main_lengths: list[int],
+        capacity: int,
+    ) -> torch.Tensor:
+        cluster_offsets, cluster_length, embeddings = tables
+        k = len(main_lengths)
+        main_size = sum(main_lengths)
+        main_offsets_before = cluster_offsets[:k].clone()
+        main_lengths_before = cluster_length[:k].clone()
+        main_rows_before = embeddings[:main_size].clone()
+        fresh_embeddings = _random_embeddings(
+            len(fresh_cluster_ids), embeddings.size(1), embeddings.dtype
+        )
+
+        dest_rows = _fresh_update(
+            device,
+            cluster_offsets,
+            cluster_length,
+            embeddings,
+            fresh_embeddings,
+            torch.tensor(fresh_cluster_ids, dtype=torch.long),
+            k,
+        )
+
+        exp_offsets, exp_lengths, exp_dest = _expected_fresh_layout(
+            main_size, k, fresh_cluster_ids
+        )
+        num_fresh = len(fresh_cluster_ids)
+        self.assertEqual(dest_rows.dtype, torch.long)
+        self.assertEqual(dest_rows.cpu().tolist(), exp_dest)
+        self.assertEqual(cluster_offsets[k:].cpu().tolist(), exp_offsets)
+        self.assertEqual(cluster_length[k:].cpu().tolist(), exp_lengths)
+        self.assertEqual(int(cluster_offsets[k].item()), main_size)
+        torch.testing.assert_close(cluster_offsets[:k], main_offsets_before)
+        torch.testing.assert_close(cluster_length[:k], main_lengths_before)
+        torch.testing.assert_close(embeddings[:main_size], main_rows_before)
+        if num_fresh > 0:
+            torch.testing.assert_close(
+                embeddings[torch.tensor(exp_dest, device=device)].cpu(),
+                fresh_embeddings,
+            )
+        stale = embeddings[main_size + num_fresh : main_size + capacity]
+        self.assertTrue(bool((stale == 0).all()), f"[{device}] stale rows not zeroed")
+        return dest_rows
+
+    def _tables(
+        self, device: str, dtype: torch.dtype = torch.float32
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        offsets, lengths, embeddings = _build_unified_tables(
+            self.MAIN_LENGTHS, self.C, self.DIM, dtype
+        )
+        return offsets.to(device), lengths.to(device), embeddings.to(device)
+
+    def test_groups_fresh_items_by_main_cluster(self) -> None:
+        for device in DEVICES:
+            for dtype in (torch.float32, torch.float16, torch.bfloat16, torch.int8):
+                with self.subTest(device=device, dtype=dtype):
+                    self._update_and_verify(
+                        device,
+                        self._tables(device, dtype),
+                        [3, 0, 3, 1, 0, 3],
+                        self.MAIN_LENGTHS,
+                        self.C,
+                    )
+
+    def test_repeated_updates_shrink_and_grow(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                tables = self._tables(device)
+                for fresh_cluster_ids in (
+                    [2, 2, 1, 0, 3, 3, 1],
+                    [1, 1],
+                    [0, 3, 2, 0, 1],
+                ):
+                    self._update_and_verify(
+                        device, tables, fresh_cluster_ids, self.MAIN_LENGTHS, self.C
+                    )
+
+    def test_empty_update_clears_region(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                tables = self._tables(device)
+                self._update_and_verify(
+                    device, tables, [0, 1, 2], self.MAIN_LENGTHS, self.C
+                )
+                self._update_and_verify(device, tables, [], self.MAIN_LENGTHS, self.C)
+                self.assertEqual(tables[0][self.K :].cpu().tolist(), [self.N] * self.K)
+                self.assertEqual(tables[1][self.K :].cpu().tolist(), [0] * self.K)
+
+    def test_full_capacity(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                self._update_and_verify(
+                    device,
+                    self._tables(device),
+                    [1, 1, 1, 1, 0, 0, 2, 2],
+                    self.MAIN_LENGTHS,
+                    self.C,
+                )
+
+    def test_per_embedding_scale(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                cluster_offsets, cluster_length, embeddings = self._tables(
+                    device, torch.int8
+                )
+                scale = (torch.rand(self.N + self.C) + 0.5).half().to(device)
+                main_scale_before = scale[: self.N].clone()
+                fresh_cluster_ids = [2, 0, 2]
+                fresh_scale = torch.tensor([1.5, 2.5, 3.5], dtype=torch.half)
+
+                _fresh_update(
+                    device,
+                    cluster_offsets,
+                    cluster_length,
+                    embeddings,
+                    _random_embeddings(3, self.DIM, torch.int8),
+                    torch.tensor(fresh_cluster_ids, dtype=torch.long),
+                    self.K,
+                    scale,
+                    fresh_scale,
+                )
+
+                _, _, exp_dest = _expected_fresh_layout(
+                    self.N, self.K, fresh_cluster_ids
+                )
+                torch.testing.assert_close(scale[: self.N], main_scale_before)
+                torch.testing.assert_close(
+                    scale[torch.tensor(exp_dest, device=device)].cpu(), fresh_scale
+                )
+                self.assertTrue(bool((scale[self.N + 3 :] == 0).all()))
+
+    def test_cpu_and_gpu_agree(self) -> None:
+        if not HAS_CUDA:
+            self.skipTest("CUDA not available")
+        main_lengths = torch.randint(0, 40, (64,)).tolist()
+        capacity = 500
+        for dtype, dim in (
+            (torch.float16, 128),
+            (torch.float32, 96),
+            (torch.int8, 3),
+            (torch.float16, 3),
+        ):
+            with self.subTest(dtype=dtype, dim=dim):
+                cpu_tables = _build_unified_tables(main_lengths, capacity, dim, dtype)
+                gpu_tables = (
+                    cpu_tables[0].cuda(),
+                    cpu_tables[1].cuda(),
+                    cpu_tables[2].cuda(),
+                )
+                fresh_embeddings = _random_embeddings(400, dim, dtype)
+                fresh_cluster_ids = torch.randint(0, 64, (400,))
+
+                cpu_dest = _fresh_update(
+                    "cpu", *cpu_tables, fresh_embeddings, fresh_cluster_ids, 64
+                )
+                gpu_dest = _fresh_update(
+                    "cuda", *gpu_tables, fresh_embeddings, fresh_cluster_ids, 64
+                )
+
+                torch.testing.assert_close(gpu_dest.cpu(), cpu_dest)
+                for cpu_t, gpu_t in zip(cpu_tables, gpu_tables):
+                    torch.testing.assert_close(gpu_t.cpu(), cpu_t, atol=0, rtol=0)
+
+    def test_invalid_inputs_raise_and_leave_tables_unchanged(self) -> None:
+        good_ids = torch.tensor([0, 1], dtype=torch.long)
+        cases = {
+            "overflow": (
+                _random_embeddings(self.C + 1, self.DIM, torch.float32),
+                torch.zeros(self.C + 1, dtype=torch.long),
+                self.K,
+            ),
+            "cluster_id_too_large": (
+                _random_embeddings(2, self.DIM, torch.float32),
+                torch.tensor([0, self.K]),
+                self.K,
+            ),
+            "negative_cluster_id": (
+                _random_embeddings(2, self.DIM, torch.float32),
+                torch.tensor([-1, 0]),
+                self.K,
+            ),
+            "wrong_table_size": (
+                _random_embeddings(2, self.DIM, torch.float32),
+                good_ids,
+                self.K + 1,
+            ),
+            "dtype_mismatch": (
+                _random_embeddings(2, self.DIM, torch.float16),
+                good_ids,
+                self.K,
+            ),
+            "dim_mismatch": (
+                _random_embeddings(2, self.DIM + 1, torch.float32),
+                good_ids,
+                self.K,
+            ),
+        }
+        for device in DEVICES:
+            for name, (fresh_embeddings, fresh_ids, k) in cases.items():
+                with self.subTest(device=device, case=name):
+                    tables = self._tables(device)
+                    before = [t.clone() for t in tables]
+                    with self.assertRaises(RuntimeError):
+                        _fresh_update(device, *tables, fresh_embeddings, fresh_ids, k)
+                    for t, b in zip(tables, before):
+                        torch.testing.assert_close(t, b, atol=0, rtol=0)
+            with self.subTest(device=device, case="scale_without_fresh_scale"):
+                tables = self._tables(device)
+                with self.assertRaises(RuntimeError):
+                    _fresh_update(
+                        device,
+                        *tables,
+                        _random_embeddings(2, self.DIM, torch.float32),
+                        good_ids,
+                        self.K,
+                        torch.ones(self.N + self.C, dtype=torch.half, device=device),
+                    )
+
+
+class TestFusedKmeanAnnUnifiedLayout(unittest.TestCase):
+    """Paired probing [c..., c + K...] over a unified table, checked against a
+    brute-force search over the main and fresh items."""
+
+    MAIN_LENGTHS: list[int] = [40, 0, 7, 33, 64, 1, 12, 20]
+    CAPACITY: int = 120
+    DIM: int = 64
+    BATCH: int = 6
+    PROBES: int = 3
+
+    def _paired_probes(
+        self, cluster_length: torch.Tensor, main_probes: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        k = len(self.MAIN_LENGTHS)
+        cluster_ids = torch.cat([main_probes, main_probes + k], dim=1)
+        lengths = cluster_length.cpu()[cluster_ids]
+        return cluster_ids, lengths, max(int(lengths.sum(1).max().item()), 1)
+
+    def _brute_force(
+        self,
+        main_embeddings: torch.Tensor,
+        fresh_embeddings: torch.Tensor,
+        fresh_cluster_ids: list[int],
+        queries: torch.Tensor,
+        main_probes: torch.Tensor,
+        scale: torch.Tensor | None,
+        fresh_scale: torch.Tensor | None,
+    ) -> list[dict[tuple[str, int], float]]:
+        """Per query: {("main", row) or ("fresh", item): score}."""
+        main_cluster_of_row = torch.repeat_interleave(
+            torch.arange(len(self.MAIN_LENGTHS)), torch.tensor(self.MAIN_LENGTHS)
+        ).tolist()
+        expected = []
+        for b in range(queries.size(0)):
+            probed = set(main_probes[b].tolist())
+            q = queries[b].double()
+            row_scores = {}
+            for row, c in enumerate(main_cluster_of_row):
+                if c in probed:
+                    s = float(main_embeddings[row].double() @ q)
+                    row_scores[("main", row)] = (
+                        s if scale is None else s / float(scale[row])
+                    )
+            for item, c in enumerate(fresh_cluster_ids):
+                if c in probed:
+                    s = float(fresh_embeddings[item].double() @ q)
+                    row_scores[("fresh", item)] = (
+                        s if fresh_scale is None else s / float(fresh_scale[item])
+                    )
+            expected.append(row_scores)
+        return expected
+
+    def _decode(
+        self,
+        scores: torch.Tensor,
+        indices: torch.Tensor,
+        main_size: int,
+        dest_rows: torch.Tensor | None,
+    ) -> list[dict[tuple[str, int], float]]:
+        item_of_row = {}
+        if dest_rows is not None:
+            item_of_row = {int(r): i for i, r in enumerate(dest_rows.tolist())}
+        decoded = []
+        for b in range(indices.size(0)):
+            row_scores = {}
+            for idx, score in zip(indices[b].tolist(), scores[b].float().tolist()):
+                if idx < 0:
+                    continue
+                is_from_fresh = idx >= main_size
+                key = ("fresh", item_of_row[idx]) if is_from_fresh else ("main", idx)
+                self.assertNotIn(key, row_scores)
+                row_scores[key] = score
+            decoded.append(row_scores)
+        return decoded
+
+    def _assert_matches(
+        self,
+        got: list[dict[tuple[str, int], float]],
+        expected: list[dict[tuple[str, int], float]],
+        atol: float,
+        rtol: float,
+        tag: str,
+    ) -> None:
+        for b, (g, e) in enumerate(zip(got, expected)):
+            self.assertEqual(set(g), set(e), f"[{tag}] query {b} hit set")
+            keys = sorted(e)
+            torch.testing.assert_close(
+                torch.tensor([g[key] for key in keys], dtype=torch.float64),
+                torch.tensor([e[key] for key in keys], dtype=torch.float64),
+                atol=atol,
+                rtol=rtol,
+                msg=lambda m, b=b: f"[{tag}] query {b} scores: {m}",
+            )
+
+    def _run_scenario(
+        self,
+        device: str,
+        dtype: torch.dtype,
+        fresh_cluster_ids: list[int] | None,
+        use_scale: bool = False,
+        use_partial_masks: bool = False,
+    ) -> None:
+        k = len(self.MAIN_LENGTHS)
+        main_size = sum(self.MAIN_LENGTHS)
+        cluster_offsets, cluster_length, embeddings = (
+            t.to(device)
+            for t in _build_unified_tables(
+                self.MAIN_LENGTHS, self.CAPACITY, self.DIM, dtype
+            )
+        )
+        main_embeddings = embeddings[:main_size].cpu()
+        scale = fresh_scale = None
+        if use_scale:
+            scale = (torch.rand(main_size + self.CAPACITY) * 64 + 32).half()
+            scale = scale.to(device)
+
+        dest_rows = None
+        fresh_ids = fresh_cluster_ids or []
+        fresh_embeddings = _random_embeddings(len(fresh_ids), self.DIM, dtype)
+        if use_scale:
+            fresh_scale = (torch.rand(len(fresh_ids)) * 64 + 32).half()
+        if fresh_cluster_ids is not None:
+            dest_rows = _fresh_update(
+                device,
+                cluster_offsets,
+                cluster_length,
+                embeddings,
+                fresh_embeddings,
+                torch.tensor(fresh_ids, dtype=torch.long),
+                k,
+                scale,
+                fresh_scale,
+            ).cpu()
+
+        queries = _random_embeddings(self.BATCH, self.DIM, dtype)
+        main_probes = torch.stack(
+            [torch.randperm(k)[: self.PROBES] for _ in range(self.BATCH)]
+        )
+        cluster_ids, lengths, max_size = self._paired_probes(
+            cluster_length, main_probes
+        )
+        divisor = 1 if dtype == torch.int8 and not use_scale else -1
+        common = (
+            cluster_offsets,
+            cluster_ids.to(device),
+            lengths.to(device),
+            embeddings,
+            queries.to(device),
+            max_size,
+        )
+        if use_partial_masks:
+            masks = _make_all_pass_partial_masks(
+                cluster_offsets.cpu(), cluster_ids, lengths, device
+            )
+            scores, indices = torch.ops.st.fused_kmean_ann_with_partial_masks(
+                *common,
+                *masks,
+                divisor_for_int8=divisor,
+                per_embedding_scale=scale,
+            )
+        else:
+            scores, indices = torch.ops.st.fused_kmean_ann(
+                *common, divisor_for_int8=divisor, per_embedding_scale=scale
+            )
+        scores, indices = scores.cpu(), indices.cpu()
+
+        main_size_from_table = int(cluster_offsets[k].item())
+        self.assertEqual(main_size_from_table, main_size)
+        got = self._decode(scores, indices, main_size_from_table, dest_rows)
+        expected = self._brute_force(
+            main_embeddings,
+            fresh_embeddings,
+            fresh_ids,
+            queries,
+            main_probes,
+            None if scale is None else scale.cpu(),
+            fresh_scale,
+        )
+        precise = dtype == torch.float32
+        tag = f"{device} {dtype} scale={use_scale} masks={use_partial_masks}"
+        self._assert_matches(
+            got,
+            expected,
+            atol=1e-3 if precise else 0.1,
+            rtol=1e-3 if precise else 1e-2,
+            tag=tag,
+        )
+        padding = indices == -1
+        self.assertTrue(bool((scores[padding].float() <= -6e4).all()), tag)
+
+    def _fresh_ids_with_big_bucket(self) -> list[int]:
+        return [4] * 40 + torch.randint(0, len(self.MAIN_LENGTHS), (50,)).tolist()
+
+    def test_cold_boot_all_fresh_buckets_empty(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                self._run_scenario(device, torch.float32, None)
+
+    def test_after_update(self) -> None:
+        for device in DEVICES:
+            for dtype in (torch.float32, torch.float16):
+                with self.subTest(device=device, dtype=dtype):
+                    self._run_scenario(device, dtype, self._fresh_ids_with_big_bucket())
+
+    def test_full_region_trailing_buckets_end_at_table_end(self) -> None:
+        fresh_ids = [0] * 70 + [3] * 50
+        for device in DEVICES:
+            with self.subTest(device=device):
+                self._run_scenario(device, torch.float32, fresh_ids)
+
+    def test_after_emptying_update(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                self._run_scenario(device, torch.float32, [])
+
+    def test_int8_with_per_embedding_scale(self) -> None:
+        for device in DEVICES:
+            with self.subTest(device=device):
+                self._run_scenario(
+                    device,
+                    torch.int8,
+                    self._fresh_ids_with_big_bucket(),
+                    use_scale=True,
+                )
+
+    def test_with_partial_masks_gpu(self) -> None:
+        if not HAS_CUDA:
+            self.skipTest("CUDA not available")
+        self._run_scenario(
+            "cuda",
+            torch.float16,
+            self._fresh_ids_with_big_bucket(),
+            use_partial_masks=True,
+        )
