@@ -41,12 +41,16 @@ inline uint64_t signature_match(
     int64_t bundle = column / C_BLOOM_V2_COL_BUNDLE_SIZE;
     int64_t bundle_b_start = bundle_b_offsets[bundle];
     int64_t b = bundle_b_offsets[bundle + 1] - bundle_b_start;
+    if (b == 0) {
+      // Every doc of a zero-b bundle has no values, so no term matches.
+      return 0;
+    }
     int64_t column_in_bundle = column % C_BLOOM_V2_COL_BUNDLE_SIZE;
-    std::array<int16_t, MAX_K_V2> used_b_p = {0};
+    std::array<int64_t, MAX_K_V2> used_b_p = {0};
     int32_t p = 0;
     int32_t resolved = 0;
     while (p < hash_k && resolved < k) {
-      int16_t b_p = static_cast<int16_t>(onebits_positions_v2[p++] % b);
+      int64_t b_p = static_cast<int64_t>(onebits_positions_v2[p++] % b);
       for (int32_t i = 0; i < resolved; ++i) {
         if (used_b_p[i] == b_p) {
           goto duplicate_continue;

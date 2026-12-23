@@ -267,6 +267,25 @@ BLOOM_INDEX_DEVICE_HOST_INLINE bool is_document_valid_with_partial_mask(
       first_item_offset_in_column_ptr[cluster_index] + doc_offset_in_cluster);
 }
 
+// Bits of bloom column `column` that belong to docs [doc_start, doc_end),
+// using the in-column order of get_bit_64_bit_mask (lowest doc id at the
+// highest bit).
+// NOLINTNEXTLINE:
+BLOOM_INDEX_DEVICE_HOST_INLINE uint64_t
+doc_range_mask_in_column(int64_t column, int64_t doc_start, int64_t doc_end) {
+  const int64_t column_start = column * C_BITS_IN_UINT64;
+  const int64_t lo = doc_start > column_start ? doc_start - column_start : 0;
+  const int64_t hi = doc_end < column_start + C_BITS_IN_UINT64
+      ? doc_end - column_start
+      : C_BITS_IN_UINT64;
+  if (hi <= lo) {
+    return 0;
+  }
+  const uint64_t from_lo = UINT64_MAX >> lo;
+  const uint64_t from_hi = hi == C_BITS_IN_UINT64 ? 0 : (UINT64_MAX >> hi);
+  return from_lo & ~from_hi;
+}
+
 #undef BLOOM_INDEX_DEVICE_HOST_INLINE
 
 // bloom_index ops declarations:

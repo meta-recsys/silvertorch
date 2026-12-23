@@ -16,6 +16,7 @@
 
 #include <ATen/ATen.h>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace at {
@@ -113,4 +114,34 @@ void decode_query_plan(
     at::Tensor& oneBitsPosition /* output */);
 
 size_t align_size(size_t size);
+
+/*
+ * b of the column bundles that cover the reserved fresh region of a bloom
+ * index built over a unified [N + C] doc space: the same sizing rule as main
+ * bundles, applied to fresh_max_feature_count values per doc. A negative
+ * fresh_max_feature_count falls back to the largest per-doc value count of the
+ * N main docs (at least 1).
+ */
+int64_t resolve_fresh_region_b(
+    const at::Tensor& feature_offsets,
+    int64_t feature_count,
+    int64_t fresh_max_feature_count,
+    int64_t k,
+    double b_multiplier);
+
+/*
+ * Validates the arguments of bloom_index_fresh_region_update before any write
+ * (dest_rows, if given, must be a permutation of [region_start,
+ * region_start + M)) and returns bloom_bundle_b_offsets on CPU.
+ */
+at::Tensor check_bloom_fresh_region_update_args(
+    const at::Tensor& bloom_index,
+    const at::Tensor& bloom_bundle_b_offsets,
+    const at::Tensor& feature_ids,
+    const at::Tensor& feature_offsets,
+    const at::Tensor& feature_values,
+    int64_t region_start,
+    int64_t region_capacity,
+    int64_t k,
+    const std::optional<at::Tensor>& dest_rows);
 } // namespace st::ops::bloom_index

@@ -617,3 +617,281 @@ class TestBloomIndexSearchReturnPartialResponseMultiple(unittest.TestCase):
                     nofuse[out_idx][i].cpu(),
                     msg=lambda m: f"fuse/no-fuse mismatch on output {out_idx} chunk {i}: {m}",
                 )
+
+
+# ---------------------------------------------------------------------------
+# Fresh region: unified [N + C] doc space searched with paired [main | fresh]
+# clusters. Main cluster c is paired with fresh sub-bucket c + K.
+# ---------------------------------------------------------------------------
+
+
+def _encode_docs(doc_values: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """One value per feature per doc; doc_values[d][f] is the value."""
+    values = [v for doc in doc_values for v in doc]
+    return (
+        torch.arange(len(values) + 1, dtype=torch.long),
+        torch.tensor(values, dtype=torch.long),
+    )
+
+
+def _expected_column_info(
+    offsets: list[int], lengths: list[int]
+) -> tuple[list[int], list[int], list[int]]:
+    counts, starts, firsts = [], [], []
+    for offset, length in zip(offsets, lengths):
+        first = offset % 64
+        counts.append((length + first + 63) // 64 if length > 0 else 0)
+        starts.append(offset // 64)
+        firsts.append(first)
+    return counts, starts, firsts
+
+
+def _decode_partial_response(
+    column_counts_cumsum: torch.Tensor,
+    first_item_offsets: torch.Tensor,
+    column_masks: torch.Tensor,
+    lengths: list[int],
+) -> list[list[bool]]:
+    """Per selected cluster, the match bit of each of its docs."""
+    cumsum = column_counts_cumsum.tolist()
+    firsts = first_item_offsets.tolist()
+    words = column_masks.tolist()
+    result = []
+    start_column = 0
+    for j, length in enumerate(lengths):
+        positions = [firsts[j] + i for i in range(length)]
+        result.append(
+            [
+                bool((words[start_column + p // 64] >> (63 - p % 64)) & 1)
+                for p in positions
+            ]
+        )
+        start_column = cumsum[j]
+    return result
+
+
+class TestBloomFreshRegionSearch(unittest.TestCase):
+    """Partial-response search over a bloom index whose fresh region was
+    rewritten in place, probed with paired [main | fresh] clusters."""
+
+    NUM_FEATURES = 2
+    HASH_K = 7
+    K = 3
+    MAIN_COUNT = 2100
+    CAPACITY = 300
+    MAIN_CLUSTER_OFFSETS = [0, 700, 1500]
+    PROBES = [[0, 2], [1, 0], [2, 1], [2, 0]]
+    FRESH_VALUE_BASE = 1_000_000
+
+    def setUp(self) -> None:
+        self.feature_ids = torch.arange(self.NUM_FEATURES, dtype=torch.int32)
+        self.main_docs = [
+            [d * 100 + f for f in range(self.NUM_FEATURES)]
+            for d in range(self.MAIN_COUNT)
+        ]
+        self.devices = ["cpu"] + (["cuda"] if HAS_CUDA else [])
+
+    def _build(self, device: str) -> tuple[torch.Tensor, torch.Tensor]:
+        offsets, values = _encode_docs(self.main_docs)
+        return torch.ops.st.bloom_index_build(
+            self.feature_ids.to(device),
+            offsets.to(device),
+            values.to(device),
+            2.0,
+            self.HASH_K,
+            False,
+            self.CAPACITY,
+        )
+
+    def _fresh_update(
+        self,
+        bloom_index: torch.Tensor,
+        b_offsets: torch.Tensor,
+        fresh_cluster_ids: list[int],
+        value_base: int,
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Writes fresh docs grouped by sub-bucket (input order kept within a
+        sub-bucket) and returns (dest_rows, cluster_offsets[2K],
+        cluster_lengths[2K])."""
+        fresh_docs = [
+            [value_base + i * 100 + f for f in range(self.NUM_FEATURES)]
+            for i in range(len(fresh_cluster_ids))
+        ]
+        order = sorted(
+            range(len(fresh_cluster_ids)), key=lambda i: fresh_cluster_ids[i]
+        )
+        dest_rows = [0] * len(order)
+        for position, i in enumerate(order):
+            dest_rows[i] = self.MAIN_COUNT + position
+        fresh_lengths = [fresh_cluster_ids.count(c) for c in range(self.K)]
+        fresh_offsets = [
+            self.MAIN_COUNT + sum(fresh_lengths[:c]) for c in range(self.K)
+        ]
+        main_ends = self.MAIN_CLUSTER_OFFSETS[1:] + [self.MAIN_COUNT]
+        main_lengths = [e - o for o, e in zip(self.MAIN_CLUSTER_OFFSETS, main_ends)]
+        device = bloom_index.device
+        offsets, values = _encode_docs(fresh_docs)
+        torch.ops.st.bloom_index_fresh_region_update(
+            bloom_index,
+            b_offsets,
+            self.feature_ids.to(device),
+            offsets.to(device),
+            values.to(device),
+            self.MAIN_COUNT,
+            self.CAPACITY,
+            self.HASH_K,
+            torch.tensor(dest_rows, dtype=torch.long, device=device),
+        )
+        return (
+            dest_rows,
+            self.MAIN_CLUSTER_OFFSETS + fresh_offsets,
+            main_lengths + fresh_lengths,
+        )
+
+    def _paired_selection(
+        self, cluster_offsets: list[int], cluster_lengths: list[int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        selected = [
+            [x for c in probe for x in (c, c + self.K)] for probe in self.PROBES
+        ]
+        return (
+            torch.tensor([[cluster_offsets[c] for c in row] for row in selected]),
+            torch.tensor([[cluster_lengths[c] for c in row] for row in selected]),
+        )
+
+    def test_generate_column_info_paired_clusters(self) -> None:
+        # Fresh sub-buckets start at N = 150 (not 64-aligned); empty ones have
+        # length 0, including one at offset N.
+        offsets = torch.tensor([[0, 150, 40, 150], [90, 170, 40, 150]])
+        lengths = torch.tensor([[40, 0, 50, 20], [60, 0, 50, 20]])
+        expected = _expected_column_info(
+            offsets.flatten().tolist(), lengths.flatten().tolist()
+        )
+        for device in self.devices:
+            with self.subTest(device=device):
+                result = torch.ops.st.generate_column_info_for_clusters(
+                    offsets.to(device), lengths.to(device)
+                )
+                for got, want in zip(result, expected):
+                    self.assertEqual(got.cpu().tolist(), want)
+
+    def test_paired_probing_matches_full_search(self) -> None:
+        base = self.FRESH_VALUE_BASE
+        plans_data, plans_offsets = _parse_queries(
+            [
+                f"0:{base}",
+                f"1:{5 * 100 + 1}",
+                f"0:{base + 300} OR 0:{1500 * 100}",
+                f"NOT 1:{base + 200 + 1}",
+            ],
+            self.HASH_K,
+        )
+        # Sub-bucket 1 stays empty.
+        fresh_cluster_ids = [2, 0, 2, 0, 2]
+        results = []
+        for device in self.devices:
+            with self.subTest(device=device):
+                bloom_index, b_offsets = self._build(device)
+                main_before = _search(
+                    bloom_index, b_offsets, plans_data, plans_offsets, device
+                )[:, : self.MAIN_COUNT].cpu()
+                dest_rows, cluster_offsets, cluster_lengths = self._fresh_update(
+                    bloom_index, b_offsets, fresh_cluster_ids, base
+                )
+                full = _search(
+                    bloom_index, b_offsets, plans_data, plans_offsets, device
+                ).cpu()
+                torch.testing.assert_close(full[:, : self.MAIN_COUNT], main_before)
+                self.assertTrue(full[0, dest_rows[0]].item())
+                # Region rows no fresh doc was written to have no bits.
+                self.assertFalse(
+                    full[0, self.MAIN_COUNT + len(fresh_cluster_ids) :].any().item()
+                )
+
+                sel_offsets, sel_lengths = self._paired_selection(
+                    cluster_offsets, cluster_lengths
+                )
+                response = _search_partial(
+                    bloom_index,
+                    b_offsets,
+                    plans_data,
+                    plans_offsets,
+                    sel_offsets,
+                    sel_lengths,
+                    device,
+                    hash_k=self.HASH_K,
+                )
+                response = tuple(t.cpu() for t in response)
+                flat_offsets = sel_offsets.flatten().tolist()
+                flat_lengths = sel_lengths.flatten().tolist()
+                counts, _, firsts = _expected_column_info(flat_offsets, flat_lengths)
+                self.assertEqual(
+                    response[0].tolist(), torch.tensor(counts).cumsum(0).tolist()
+                )
+                self.assertEqual(response[1].tolist(), firsts)
+                decoded = _decode_partial_response(
+                    response[0], response[1], response[2], flat_lengths
+                )
+                for j, (offset, length) in enumerate(zip(flat_offsets, flat_lengths)):
+                    q = j // sel_offsets.size(1)
+                    self.assertEqual(
+                        decoded[j], full[q, offset : offset + length].tolist()
+                    )
+                results.append(response)
+        for other in results[1:]:
+            for a, b in zip(results[0], other):
+                torch.testing.assert_close(a, b)
+
+    def test_paired_probing_multiple_chunks(self) -> None:
+        plans_data, plans_offsets = _parse_queries(
+            ["0:1000000", "1:2000101", "0:0", "NOT 0:100"], self.HASH_K
+        )
+        chunk_fresh = [([0, 1, 1, 0], 1_000_000), ([2, 2, 1], 2_000_000)]
+        outputs = {}
+        for device in self.devices:
+            chunks = []
+            for fresh_cluster_ids, value_base in chunk_fresh:
+                bloom_index, b_offsets = self._build(device)
+                _, cluster_offsets, cluster_lengths = self._fresh_update(
+                    bloom_index, b_offsets, fresh_cluster_ids, value_base
+                )
+                chunks.append(
+                    (bloom_index, b_offsets)
+                    + self._paired_selection(cluster_offsets, cluster_lengths)
+                )
+            indices, b_offsets_list, sel_offsets_list, sel_lengths_list = map(
+                list, zip(*chunks)
+            )
+            for fuse in [False, True] if device == "cuda" else [False]:
+                multiple = _search_partial_multiple(
+                    indices,
+                    b_offsets_list,
+                    plans_data,
+                    plans_offsets,
+                    sel_offsets_list,
+                    sel_lengths_list,
+                    device,
+                    hash_k=self.HASH_K,
+                    fuse=fuse,
+                )
+                outputs[(device, fuse)] = [[t.cpu() for t in out] for out in multiple]
+            for i, chunk in enumerate(chunks):
+                single = _search_partial(
+                    chunk[0],
+                    chunk[1],
+                    plans_data,
+                    plans_offsets,
+                    chunk[2],
+                    chunk[3],
+                    device,
+                    hash_k=self.HASH_K,
+                )
+                for out_idx in range(3):
+                    torch.testing.assert_close(
+                        outputs[(device, False)][out_idx][i], single[out_idx].cpu()
+                    )
+        reference = outputs[("cpu", False)]
+        for out in outputs.values():
+            for out_idx in range(3):
+                for a, b in zip(reference[out_idx], out[out_idx]):
+                    torch.testing.assert_close(a, b)
