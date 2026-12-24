@@ -244,6 +244,10 @@ __inline__ __device__ uint64_t signature_match<true>(
     int64_t k,
     int64_t p_k,
     typename QueryPlanOneBitsPType<true>::type oneBitsPosition[]) {
+  if (b == 0) {
+    // Every doc of a zero-b bundle has no values, so no term matches.
+    return 0;
+  }
   uint64_t result = ~(static_cast<uint64_t>(0));
   // TODO(zhenwang): get rid of duplicate check here.
   // we use MAX_K_V2 here because I observed that if we use large number

@@ -348,7 +348,8 @@ std::tuple<Tensor, Tensor> generate_column_b_and_signature_offsets(
     int64_t document_count,
     int64_t column_count,
     int64_t k,
-    double b_multiplier) {
+    double b_multiplier,
+    int64_t fresh_b) {
   int64_t block_size = BLOOM_BUILD_BLOCK_THREADS;
   int64_t grid_size = std::min(
       at::ceil_div(column_count, BLOOM_BUILD_V2_WARP_PER_BLOCK),
@@ -375,6 +376,14 @@ std::tuple<Tensor, Tensor> generate_column_b_and_signature_offsets(
       b_sizes.data_ptr<int64_t>(),
       signature_sizes.data_ptr<int64_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (fresh_b > 0) {
+    // Columns from the one holding doc `document_count` onwards overlap the
+    // reserved fresh region.
+    int64_t first_fresh_column = document_count / C_BITS_IN_UINT64;
+    b_sizes.slice(0, first_fresh_column + 1).clamp_min_(fresh_b);
+    signature_sizes.slice(0, first_fresh_column + 1)
+        .clamp_min_(round_bits_to_bytes(fresh_b));
+  }
   if constexpr (C_BLOOM_V2_COL_BUNDLE_SIZE == 1) {
     at::cumsum_out(b_sizes, b_sizes, 0);
     at::cumsum_out(signature_sizes, signature_sizes, 0);
@@ -595,10 +604,16 @@ __global__ void generate_bloom_index_without_signature_kernel(
     const int32_t*
         aligned_feature_indices_ptr, // optional: if provided, use directly
                                      // instead of computing positions
+    // Docs [0, document_count) occupy rows [row_start, row_start +
+    // document_count); row row_start + i holds doc row_doc_ids[i] if
+    // row_doc_ids is given, else doc i.
+    const int64_t* row_doc_ids,
+    int64_t row_start,
+    int64_t first_column, // first column to process.
     int64_t b,
     int64_t k,
     int64_t document_count,
-    int64_t column_count, // (doucment_count + 64 - 1) / 64
+    int64_t column_count, // number of columns to process.
     int64_t
         bloom_index_column_count, // v1 only: row length for 2d v2 bloom index.
                                   // NOTE: it may count reserved slots.
@@ -615,8 +630,9 @@ __global__ void generate_bloom_index_without_signature_kernel(
   uint32_t warp_id = thread_id / C10_WARP_SIZE;
   uint32_t local_warp_id = warp_id % BLOOM_SAVE_MEM_BUILD_WARP_COUNT_PER_BLOCK;
   uint32_t tidx = thread_id % C10_WARP_SIZE;
-  for (uint32_t i = warp_id; i < column_count;
-       i += gridDim.x * BLOOM_SAVE_MEM_BUILD_WARP_COUNT_PER_BLOCK) {
+  for (uint32_t column_idx = warp_id; column_idx < column_count;
+       column_idx += gridDim.x * BLOOM_SAVE_MEM_BUILD_WARP_COUNT_PER_BLOCK) {
+    const uint32_t i = static_cast<uint32_t>(first_column + column_idx);
     // get right b, v1: static b, v2: dynamic b.
     int64_t resolved_b = b;
     uint32_t bundle_id = 0;
@@ -626,17 +642,20 @@ __global__ void generate_bloom_index_without_signature_kernel(
           __ldg(column_bundle_b_offsets + bundle_id);
     }
 
-    uint32_t warp_start_doc_id = i * C_BITS_IN_UINT64;
+    int64_t warp_start_row = static_cast<int64_t>(i) * C_BITS_IN_UINT64;
     for (uint32_t feature_idx = 0; feature_idx < feature_count; ++feature_idx) {
       // compute max cardinality of current column for each feature.
       int64_t feature_id = static_cast<int64_t>(index_feature_ids[feature_idx]);
       for (uint32_t j = 0; j < BLOOM_NO_SIGNATURE_BUILD_DOC_PER_THREAD; ++j) {
         uint32_t cardinality = 0;
-        uint32_t doc_id = warp_start_doc_id + j * C10_WARP_SIZE + tidx;
-        int64_t offset_start = static_cast<int64_t>(doc_id) * feature_count;
+        int64_t doc_id = warp_start_row + j * C10_WARP_SIZE + tidx - row_start;
         int64_t value_start = 0;
         int64_t value_end = 0;
-        if (doc_id < document_count) {
+        if (doc_id >= 0 && doc_id < document_count) {
+          if (row_doc_ids != nullptr) {
+            doc_id = row_doc_ids[doc_id];
+          }
+          int64_t offset_start = doc_id * feature_count;
           value_start = index_feature_offsets[offset_start + feature_idx];
           value_end = index_feature_offsets[offset_start + feature_idx + 1];
           cardinality = static_cast<uint32_t>(value_end - value_start);
@@ -684,6 +703,53 @@ __global__ void generate_bloom_index_without_signature_kernel(
   }
 }
 
+// ORs the bits of docs [0, document_count) into columns [first_column,
+// first_column + column_count) of an existing bloom index; see
+// generate_bloom_index_without_signature_kernel for the row mapping.
+template <bool is_bloom_index_v2>
+void write_bloom_index_without_signature(
+    const Tensor& bloom_index,
+    const Tensor& feature_ids,
+    const Tensor& feature_offsets,
+    const Tensor& feature_values,
+    const int64_t* column_bundle_b_offsets, // v2 only.
+    const int32_t* aligned_feature_indices_ptr,
+    const int64_t* row_doc_ids,
+    int64_t row_start,
+    int64_t first_column,
+    int64_t b,
+    int64_t k,
+    int64_t bloom_index_column_count, // v1 only.
+    int64_t column_count,
+    int64_t document_count) {
+  int64_t block_size = BLOOM_BUILD_BLOCK_THREADS;
+  int64_t grid_size = std::min(
+      at::ceil_div(column_count, BLOOM_SAVE_MEM_BUILD_WARP_COUNT_PER_BLOCK),
+      128L *
+          CHECK_NOTNULL(at::cuda::getCurrentDeviceProperties())
+              ->multiProcessorCount);
+  TORCH_DSA_KERNEL_LAUNCH(
+      generate_bloom_index_without_signature_kernel<is_bloom_index_v2>,
+      grid_size,
+      block_size,
+      0,
+      at::cuda::getCurrentCUDAStream(),
+      feature_ids.packed_accessor32<int32_t, 1>(),
+      feature_offsets.packed_accessor64<int64_t, 1>(),
+      feature_values.packed_accessor64<int64_t, 1>(),
+      column_bundle_b_offsets,
+      aligned_feature_indices_ptr,
+      row_doc_ids,
+      row_start,
+      first_column,
+      b,
+      k,
+      document_count,
+      column_count,
+      bloom_index_column_count,
+      bloom_index.data_ptr<int64_t>());
+}
+
 template <bool is_bloom_index_v2>
 Tensor generate_bloom_index_without_signature_launch(
     const Tensor& feature_ids,
@@ -716,30 +782,21 @@ Tensor generate_bloom_index_without_signature_launch(
         c10::TensorOptions().dtype(at::kLong).device(feature_values.device()));
   }
 
-  int64_t block_size = BLOOM_BUILD_BLOCK_THREADS;
-  int64_t grid_size = std::min(
-      at::ceil_div(
-          compute_column_count, BLOOM_SAVE_MEM_BUILD_WARP_COUNT_PER_BLOCK),
-      128L *
-          CHECK_NOTNULL(at::cuda::getCurrentDeviceProperties())
-              ->multiProcessorCount);
-  TORCH_DSA_KERNEL_LAUNCH(
-      generate_bloom_index_without_signature_kernel<is_bloom_index_v2>,
-      grid_size,
-      block_size,
-      0,
-      at::cuda::getCurrentCUDAStream(),
-      feature_ids.packed_accessor32<int32_t, 1>(),
-      feature_offsets.packed_accessor64<int64_t, 1>(),
-      feature_values.packed_accessor64<int64_t, 1>(),
+  write_bloom_index_without_signature<is_bloom_index_v2>(
+      bloom_index,
+      feature_ids,
+      feature_offsets,
+      feature_values,
       column_bundle_b_offsets,
       aligned_feature_indices_ptr,
+      /*row_doc_ids=*/nullptr,
+      /*row_start=*/0,
+      /*first_column=*/0,
       b,
       k,
-      document_count,
-      compute_column_count,
       bloom_index_column_count,
-      bloom_index.data_ptr<int64_t>());
+      compute_column_count,
+      document_count);
   return bloom_index;
 }
 
@@ -777,6 +834,33 @@ __global__ void generate_bloom_index_transpose_kernel(
   }
 }
 
+// One thread per bloom column: clears the bits of docs [doc_start, doc_end)
+// in every b position of the column and keeps the other docs' bits.
+__global__ void clear_doc_range_kernel(
+    uint64_t* bloom_index,
+    const int64_t* column_bundle_b_offsets,
+    int64_t first_column,
+    int64_t column_count,
+    int64_t doc_start,
+    int64_t doc_end,
+    TORCH_DSA_KERNEL_ARGS) {
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < column_count;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t column = first_column + idx;
+    const int64_t bundle = column / C_BLOOM_V2_COL_BUNDLE_SIZE;
+    const int64_t b_start = __ldg(column_bundle_b_offsets + bundle);
+    const int64_t b = __ldg(column_bundle_b_offsets + bundle + 1) - b_start;
+    const uint64_t keep = ~doc_range_mask_in_column(column, doc_start, doc_end);
+    uint64_t* column_ptr = bloom_index + b_start * C_BLOOM_V2_COL_BUNDLE_SIZE +
+        column % C_BLOOM_V2_COL_BUNDLE_SIZE;
+    for (int64_t pos = 0; pos < b; ++pos) {
+      column_ptr[pos * C_BLOOM_V2_COL_BUNDLE_SIZE] &= keep;
+    }
+  }
+}
+
 } // namespace
 
 template <bool is_bloom_index_v2>
@@ -793,7 +877,12 @@ std::tuple<Tensor, Tensor> bloom_index_build_common(
     // end bloom index v1 only parameters.
     int64_t k,
     bool fast_build,
-    const Tensor* aligned_feature_indices) {
+    const Tensor* aligned_feature_indices,
+    // start bloom index v2 only parameters.
+    int64_t fresh_capacity,
+    int64_t fresh_max_feature_count
+    // end bloom index v2 only parameters.
+) {
   bloom_index_feature_check(feature_ids, feature_offsets, feature_values);
   at::cuda::OptionalCUDAGuard device_guard;
   device_guard.set_index(feature_ids.device().index());
@@ -812,7 +901,20 @@ std::tuple<Tensor, Tensor> bloom_index_build_common(
   if constexpr (is_bloom_index_v2) {
     TORCH_CHECK(b_multiplier > 1.0, "b_multiplier must be greater than 1.0");
     TORCH_CHECK(reserved_num_docs <= 0, "reserved docs is not supported in v2");
+    TORCH_CHECK(
+        fresh_capacity >= 0,
+        "fresh_capacity must be >= 0, got ",
+        fresh_capacity);
     int64_t feature_count = feature_ids.size(0);
+    int64_t fresh_b = fresh_capacity > 0 ? resolve_fresh_region_b(
+                                               feature_offsets,
+                                               feature_count,
+                                               fresh_max_feature_count,
+                                               k,
+                                               b_multiplier)
+                                         : 0;
+    compute_column_count =
+        at::ceil_div(document_count + fresh_capacity, C_BITS_IN_UINT64);
     auto [bundle_b_offsets, bundle_signature_offsets] =
         generate_column_b_and_signature_offsets(
             feature_offsets,
@@ -820,7 +922,8 @@ std::tuple<Tensor, Tensor> bloom_index_build_common(
             document_count,
             compute_column_count,
             k,
-            b_multiplier);
+            b_multiplier,
+            fresh_b);
     column_bundle_b_offsets = std::move(bundle_b_offsets);
     column_bundle_signature_offsets = std::move(bundle_signature_offsets);
     column_bundle_b_offsets_ptr = column_bundle_b_offsets.data_ptr<int64_t>();
@@ -916,7 +1019,9 @@ std::tuple<Tensor, Tensor> bloom_index_build_cuda(
     const Tensor& feature_values,
     double b_multiplier,
     int64_t k,
-    bool fast_build) {
+    bool fast_build,
+    int64_t fresh_capacity,
+    int64_t fresh_max_feature_count) {
   return bloom_index_build_common<true>(
       feature_ids,
       feature_offsets,
@@ -926,7 +1031,88 @@ std::tuple<Tensor, Tensor> bloom_index_build_cuda(
       -1,
       k,
       fast_build,
-      nullptr);
+      nullptr,
+      fresh_capacity,
+      fresh_max_feature_count);
+}
+
+void bloom_index_fresh_region_update_cuda(
+    const Tensor& bloom_index,
+    const Tensor& bloom_bundle_b_offsets,
+    const Tensor& feature_ids,
+    const Tensor& feature_offsets,
+    const Tensor& feature_values,
+    int64_t region_start,
+    int64_t region_capacity,
+    int64_t k,
+    const std::optional<Tensor>& dest_rows) {
+  TORCH_CHECK(bloom_index.is_cuda(), "bloom_index must be on CUDA");
+  at::cuda::CUDAGuard device_guard(bloom_index.device());
+  check_bloom_fresh_region_update_args(
+      bloom_index,
+      bloom_bundle_b_offsets,
+      feature_ids,
+      feature_offsets,
+      feature_values,
+      region_start,
+      region_capacity,
+      k,
+      dest_rows);
+  if (region_capacity == 0) {
+    return;
+  }
+  const int64_t region_end = region_start + region_capacity;
+  const int64_t first_column = region_start / C_BITS_IN_UINT64;
+  const int64_t column_count =
+      at::ceil_div(region_end, C_BITS_IN_UINT64) - first_column;
+  const int64_t max_grid_size = 128L *
+      CHECK_NOTNULL(at::cuda::getCurrentDeviceProperties())
+          ->multiProcessorCount;
+  auto* bloom_index_ptr =
+      reinterpret_cast<uint64_t*>(bloom_index.data_ptr<int64_t>());
+  const int64_t* b_offsets_ptr = bloom_bundle_b_offsets.data_ptr<int64_t>();
+  TORCH_DSA_KERNEL_LAUNCH(
+      clear_doc_range_kernel,
+      std::min(
+          at::ceil_div(column_count, BLOOM_BUILD_BLOCK_THREADS), max_grid_size),
+      BLOOM_BUILD_BLOCK_THREADS,
+      0,
+      at::cuda::getCurrentCUDAStream(),
+      bloom_index_ptr,
+      b_offsets_ptr,
+      first_column,
+      column_count,
+      region_start,
+      region_end);
+
+  const int64_t doc_count = (feature_offsets.numel() - 1) / feature_ids.numel();
+  if (doc_count == 0) {
+    return;
+  }
+  // Row region_start + i holds doc row_doc_ids[i]: the inverse of dest_rows.
+  std::optional<Tensor> row_doc_ids;
+  if (dest_rows.has_value()) {
+    row_doc_ids = at::empty_like(*dest_rows);
+    row_doc_ids->index_copy_(
+        0,
+        *dest_rows - region_start,
+        at::arange(doc_count, dest_rows->options()));
+  }
+  write_bloom_index_without_signature</*is_bloom_index_v2=*/true>(
+      bloom_index,
+      feature_ids,
+      feature_offsets,
+      feature_values,
+      b_offsets_ptr,
+      /*aligned_feature_indices_ptr=*/nullptr,
+      row_doc_ids.has_value() ? row_doc_ids->data_ptr<int64_t>() : nullptr,
+      region_start,
+      first_column,
+      /*b=*/-1,
+      k,
+      /*bloom_index_column_count=*/-1,
+      at::ceil_div(region_start + doc_count, C_BITS_IN_UINT64) - first_column,
+      doc_count);
 }
 
 TORCH_LIBRARY_IMPL(st, CUDA, m) {
@@ -934,6 +1120,11 @@ TORCH_LIBRARY_IMPL(st, CUDA, m) {
       "bloom_index_build",
       torch::dispatch(
           c10::DispatchKey::CUDA, TORCH_FN(bloom_index_build_cuda)));
+  m.impl(
+      "bloom_index_fresh_region_update",
+      torch::dispatch(
+          c10::DispatchKey::CUDA,
+          TORCH_FN(bloom_index_fresh_region_update_cuda)));
 }
 
 } // namespace bloom_indexer

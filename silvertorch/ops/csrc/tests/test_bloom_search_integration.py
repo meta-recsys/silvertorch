@@ -187,5 +187,135 @@ class TestBloomSearchIntegration(unittest.TestCase):
         self.assertEqual(result.dtype, torch.long)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _member_bits(
+    response: tuple[torch.Tensor, torch.Tensor, torch.Tensor], lengths: list[int]
+) -> list[list[bool]]:
+    """Decodes a partial response into one match bit per probed doc."""
+    cumsum, firsts, words = (t.tolist() for t in response)
+    bits = []
+    start_column = 0
+    for j, length in enumerate(lengths):
+        positions = [firsts[j] + i for i in range(length)]
+        bits.append(
+            [
+                bool((words[start_column + p // 64] >> (63 - p % 64)) & 1)
+                for p in positions
+            ]
+        )
+        start_column = cumsum[j]
+    return bits
+
+
+class TestBloomSearchFreshRegion(unittest.TestCase):
+    """End-to-end over a unified [N + C] doc space: build with a reserved
+    fresh region, stream fresh docs into it, and search with paired
+    [main | fresh] clusters (main cluster c is paired with sub-bucket c + K)."""
+
+    K = 2
+    HASH_K = 7
+    CAPACITY = 4
+    # Main clusters: docs [0, 3) and [3, 5); N = main_size = 5.
+    MAIN_OFFSETS = [0, 3]
+    MAIN_LENGTHS = [3, 2]
+    MAIN_DOCS = [[(1, 100 + d), (2, 7)] for d in range(5)]
+
+    def setUp(self) -> None:
+        self.main_size = len(self.MAIN_DOCS)
+        feature_ids, offsets, values = _make_features(self.main_size, self.MAIN_DOCS)
+        self.feature_ids = feature_ids
+        self.bloom_index, self.b_offsets = torch.ops.st.bloom_index_build(
+            feature_ids, offsets, values, 2.0, self.HASH_K, False, self.CAPACITY
+        )
+
+    def _stream(self, fresh: list[tuple[int, list[tuple[int, int]]]]) -> list[int]:
+        """Writes (cluster id, features) items grouped by sub-bucket and returns
+        the [2K] cluster offsets followed by the [2K] cluster lengths."""
+        order = sorted(range(len(fresh)), key=lambda i: fresh[i][0])
+        dest_rows = [0] * len(fresh)
+        for position, i in enumerate(order):
+            dest_rows[i] = self.main_size + position
+        offsets = torch.zeros(1, dtype=torch.long)
+        values = torch.zeros(0, dtype=torch.long)
+        if fresh:
+            _, offsets, values = _make_features(
+                len(fresh), [features for _, features in fresh]
+            )
+        torch.ops.st.bloom_index_fresh_region_update(
+            self.bloom_index,
+            self.b_offsets,
+            self.feature_ids,
+            offsets,
+            values,
+            self.main_size,
+            self.CAPACITY,
+            self.HASH_K,
+            torch.tensor(dest_rows, dtype=torch.long),
+        )
+        fresh_lengths = [sum(c == k for c, _ in fresh) for k in range(self.K)]
+        fresh_offsets = [self.main_size + sum(fresh_lengths[:k]) for k in range(self.K)]
+        return self.MAIN_OFFSETS + fresh_offsets + self.MAIN_LENGTHS + fresh_lengths
+
+    def _parse(self, expression: str) -> tuple[torch.Tensor, torch.Tensor]:
+        _, tensors = torch.ops.st.parse_expression_query_batch(
+            [expression], torch.ones(1, dtype=torch.long), self.HASH_K, True, 5
+        )
+        return tensors[0], tensors[1]
+
+    def _probe(
+        self, expression: str, cluster: int, layout: list[int]
+    ) -> tuple[list[int], list[int], list[list[bool]], torch.Tensor]:
+        """Probes main cluster `cluster` and its fresh sub-bucket."""
+        offsets = [layout[cluster], layout[cluster + self.K]]
+        lengths = [layout[2 * self.K + cluster], layout[3 * self.K + cluster]]
+        plans_data, plans_offsets = self._parse(expression)
+        response = torch.ops.st.bloom_index_search_batch_return_partial_response(
+            self.bloom_index,
+            self.b_offsets,
+            plans_data,
+            plans_offsets,
+            torch.tensor([offsets]),
+            torch.tensor([lengths]),
+            3,
+            self.HASH_K,
+        )
+        return offsets, lengths, _member_bits(response, lengths), response[0]
+
+    def test_fresh_docs_found_through_paired_probe(self) -> None:
+        layout = self._stream([(1, [(1, 900), (2, 8)]), (0, [(1, 901), (2, 8)])])
+        offsets, _, bits, _ = self._probe("1:900", 1, layout)
+        # The sub-bucket of cluster 1 starts after the one of cluster 0.
+        self.assertEqual(offsets[1], self.main_size + 1)
+        self.assertGreaterEqual(offsets[1], self.main_size)  # is_from_fresh
+        self.assertEqual(bits[1], [True])
+
+        _, _, bits, _ = self._probe("2:7", 0, layout)
+        self.assertEqual(bits[0], [True, True, True])
+
+    def test_replaced_region_drops_stale_docs(self) -> None:
+        self._stream([(1, [(1, 900), (2, 8)]), (0, [(1, 901), (2, 8)])])
+        layout = self._stream([(1, [(1, 902), (2, 8)])])
+        # Sub-bucket of cluster 0 is now empty and contributes no column.
+        _, lengths, bits, column_counts_cumsum = self._probe("1:901", 0, layout)
+        self.assertEqual(lengths[1], 0)
+        self.assertEqual(bits[1], [])
+        self.assertEqual(column_counts_cumsum[1].item(), column_counts_cumsum[0].item())
+        _, _, bits, _ = self._probe("1:902", 1, layout)
+        self.assertEqual(bits[1], [True])
+
+        full = torch.ops.st.bloom_index_search_batch(
+            self.bloom_index,
+            self.b_offsets,
+            *self._parse("1:900"),
+            3,
+            self.HASH_K,
+            True,
+        )
+        # Row N + 1 is empty after the second update.
+        self.assertFalse(full[0, self.main_size + 1].item())
+
+    def test_empty_update_clears_region(self) -> None:
+        self._stream([(1, [(1, 900), (2, 8)])])
+        layout = self._stream([])
+        self.assertEqual(layout[3 * self.K :], [0, 0])
+        _, _, bits, _ = self._probe("2:7", 1, layout)
+        self.assertEqual(bits, [[True, True], []])

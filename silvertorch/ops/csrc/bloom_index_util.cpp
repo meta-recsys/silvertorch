@@ -14,6 +14,7 @@
 
 #include <ATen/ATen.h>
 #include <c10/util/Exception.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -176,6 +177,186 @@ void decode_query_plan(
       c10::TensorOptions().dtype(
           c10::CppTypeToScalarType<
               typename QueryPlanOneBitsPType<is_bloom_index_v2>::type>::value));
+}
+
+int64_t resolve_fresh_region_b(
+    const Tensor& feature_offsets,
+    int64_t feature_count,
+    int64_t fresh_max_feature_count,
+    int64_t k,
+    double b_multiplier) {
+  TORCH_CHECK(
+      fresh_max_feature_count != 0,
+      "fresh_max_feature_count must be positive, or negative to derive it "
+      "from the main docs");
+  int64_t max_feature_count = fresh_max_feature_count;
+  if (max_feature_count < 0) {
+    max_feature_count = 1;
+    int64_t main_doc_count = (feature_offsets.numel() - 1) / feature_count;
+    if (main_doc_count > 0) {
+      Tensor doc_bounds = feature_offsets.slice(
+          0, 0, main_doc_count * feature_count + 1, feature_count);
+      max_feature_count = std::max<int64_t>(
+          max_feature_count,
+          (doc_bounds.slice(0, 1) - doc_bounds.slice(0, 0, main_doc_count))
+              .max()
+              .item<int64_t>());
+    }
+  }
+  int64_t b = static_cast<int64_t>(
+      static_cast<double>(max_feature_count * k) * b_multiplier);
+  TORCH_CHECK(
+      b <= MAX_B_V2, "fresh region b ", b, " exceeds MAX_B_V2 ", MAX_B_V2);
+  return b;
+}
+
+Tensor check_bloom_fresh_region_update_args(
+    const Tensor& bloom_index,
+    const Tensor& bloom_bundle_b_offsets,
+    const Tensor& feature_ids,
+    const Tensor& feature_offsets,
+    const Tensor& feature_values,
+    int64_t region_start,
+    int64_t region_capacity,
+    int64_t k,
+    const std::optional<Tensor>& dest_rows) {
+  const auto device = bloom_index.device();
+  TORCH_CHECK(
+      bloom_index.dim() == 1 && bloom_index.scalar_type() == at::kLong &&
+          bloom_index.is_contiguous(),
+      "bloom_index must be a contiguous 1-D int64 tensor");
+  TORCH_CHECK(
+      bloom_bundle_b_offsets.dim() == 1 &&
+          bloom_bundle_b_offsets.scalar_type() == at::kLong &&
+          bloom_bundle_b_offsets.numel() >= 1,
+      "bloom_bundle_b_offsets must be a non-empty 1-D int64 tensor");
+  TORCH_CHECK(
+      feature_ids.scalar_type() == at::kInt && feature_ids.dim() == 1 &&
+          feature_ids.numel() > 0 && feature_ids.is_contiguous(),
+      "feature_ids must be a non-empty contiguous 1-D int32 tensor");
+  TORCH_CHECK(
+      feature_offsets.scalar_type() == at::kLong &&
+          feature_offsets.dim() == 1 && feature_offsets.numel() >= 1 &&
+          feature_offsets.is_contiguous(),
+      "feature_offsets must be a non-empty contiguous 1-D int64 tensor");
+  TORCH_CHECK(
+      feature_values.scalar_type() == at::kLong && feature_values.dim() == 1 &&
+          feature_values.is_contiguous(),
+      "feature_values must be a contiguous 1-D int64 tensor");
+  for (const Tensor* t :
+       {&bloom_bundle_b_offsets,
+        &feature_ids,
+        &feature_offsets,
+        &feature_values}) {
+    TORCH_CHECK(
+        t->device() == device,
+        "all inputs must be on the bloom_index device ",
+        device,
+        ", got ",
+        t->device());
+  }
+  const int64_t feature_count = feature_ids.numel();
+  TORCH_CHECK(
+      (feature_offsets.numel() - 1) % feature_count == 0,
+      "feature_offsets size ",
+      feature_offsets.numel(),
+      " must be 1 + a multiple of the feature_ids size ",
+      feature_count);
+  const int64_t doc_count = (feature_offsets.numel() - 1) / feature_count;
+  TORCH_CHECK(
+      k > 0 && k <= static_cast<int64_t>(MAX_K),
+      "k must be in [1, ",
+      MAX_K,
+      "], got ",
+      k);
+  TORCH_CHECK(
+      region_start >= 0, "region_start must be >= 0, got ", region_start);
+  TORCH_CHECK(
+      region_capacity >= 0,
+      "region_capacity must be >= 0, got ",
+      region_capacity);
+  TORCH_CHECK(
+      doc_count <= region_capacity,
+      "fresh doc count ",
+      doc_count,
+      " exceeds region_capacity ",
+      region_capacity);
+
+  Tensor b_offsets = bloom_bundle_b_offsets.to(at::kCPU).contiguous();
+  const int64_t* b_offsets_ptr = b_offsets.data_ptr<int64_t>();
+  const int64_t bundle_count = b_offsets.numel() - 1;
+  const int64_t region_end = region_start + region_capacity;
+  TORCH_CHECK(
+      region_end <= bundle_count * C_BITS_IN_BLOOM_V2_COL_BUNDLE,
+      "fresh region [",
+      region_start,
+      ", ",
+      region_end,
+      ") exceeds the ",
+      bundle_count * C_BITS_IN_BLOOM_V2_COL_BUNDLE,
+      " docs addressable by the bloom index");
+  TORCH_CHECK(
+      bloom_index.numel() ==
+          b_offsets_ptr[bundle_count] * C_BLOOM_V2_COL_BUNDLE_SIZE,
+      "bloom_index size ",
+      bloom_index.numel(),
+      " does not match bloom_bundle_b_offsets[-1] * ",
+      C_BLOOM_V2_COL_BUNDLE_SIZE,
+      " = ",
+      b_offsets_ptr[bundle_count] * C_BLOOM_V2_COL_BUNDLE_SIZE);
+  if (region_capacity > 0) {
+    for (int64_t bundle = region_start / C_BITS_IN_BLOOM_V2_COL_BUNDLE;
+         bundle * C_BITS_IN_BLOOM_V2_COL_BUNDLE < region_end;
+         ++bundle) {
+      const int64_t b = b_offsets_ptr[bundle + 1] - b_offsets_ptr[bundle];
+      TORCH_CHECK(
+          b >= k,
+          "column bundle ",
+          bundle,
+          " overlapping the fresh region has b = ",
+          b,
+          " < k = ",
+          k,
+          "; build the index with fresh_capacity covering the region");
+    }
+  }
+
+  const int64_t value_end = feature_offsets[-1].item<int64_t>();
+  TORCH_CHECK(
+      value_end <= feature_values.numel(),
+      "feature_offsets[-1] = ",
+      value_end,
+      " exceeds the feature_values size ",
+      feature_values.numel());
+
+  if (dest_rows.has_value()) {
+    TORCH_CHECK(
+        dest_rows->scalar_type() == at::kLong && dest_rows->dim() == 1 &&
+            dest_rows->is_contiguous() && dest_rows->device() == device,
+        "dest_rows must be a contiguous 1-D int64 tensor on the bloom_index device");
+    TORCH_CHECK(
+        dest_rows->numel() == doc_count,
+        "dest_rows size ",
+        dest_rows->numel(),
+        " must equal the fresh doc count ",
+        doc_count);
+    if (doc_count > 0) {
+      auto [min_row, max_row] = at::aminmax(*dest_rows);
+      TORCH_CHECK(
+          min_row.item<int64_t>() >= region_start &&
+              max_row.item<int64_t>() < region_start + doc_count,
+          "dest_rows must lie in [region_start, region_start + M) = [",
+          region_start,
+          ", ",
+          region_start + doc_count,
+          ")");
+      TORCH_CHECK(
+          std::get<0>(at::_unique(*dest_rows, /*sorted=*/false)).numel() ==
+              doc_count,
+          "dest_rows must not contain duplicates");
+    }
+  }
+  return b_offsets;
 }
 
 // Template instantiations
